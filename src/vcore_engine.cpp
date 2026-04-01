@@ -4,10 +4,12 @@
 #include <pthread.h>
 #include <unistd.h>
 #include <dlfcn.h>
+#ifdef __ANDROID__
 #include <android/log.h>
 #include <android/native_window.h>
 #include <android/native_window_jni.h>
 #include <jni.h>
+#endif
 #include <EGL/egl.h>
 #include <GLES2/gl2.h>
 #include <GLES3/gl3.h>
@@ -15,16 +17,30 @@
 #include "mpv/render_gl.h"
 
 #define LOG_TAG "VCORE_NATIVE"
+#ifdef __ANDROID__
 #define LOGI(...) __android_log_print(ANDROID_LOG_INFO, LOG_TAG, __VA_ARGS__)
 #define LOGE(...) __android_log_print(ANDROID_LOG_ERROR, LOG_TAG, __VA_ARGS__)
+#else
+#include <stdio.h>
+#define LOGI(...) { printf("[INFO][%s] ", LOG_TAG); printf(__VA_ARGS__); printf("\n"); }
+#define LOGE(...) { printf("[ERROR][%s] ", LOG_TAG); printf(__VA_ARGS__); printf("\n"); }
+#endif
 
 // ============================================================================
 // Persistent State
 // ============================================================================
 static mpv_handle *mpv_ctx = NULL;
 static mpv_render_context *mpv_gl = NULL;
+#ifdef __ANDROID__
 static ANativeWindow *native_window = NULL;
 static JavaVM *global_jvm = NULL;
+#else
+// Tizen / Desktop Texture Bridge
+static uint8_t* frame_pixels = NULL;
+static int frame_width = 1920;
+static int frame_height = 1080;
+static void (*on_frame_available_cb)() = NULL;
+#endif
 
 static pthread_t event_thread;
 static int event_thread_running = 0;
@@ -55,9 +71,11 @@ static void on_mpv_update(void *ctx) {
 // Background Render Thread
 // ============================================================================
 static void *render_loop(void *arg) {
-    LOGI("Render thread started. Attaching to JVM...");
+    LOGI("Render thread started.");
+#ifdef __ANDROID__
     JNIEnv *env = nullptr;
     if (global_jvm) global_jvm->AttachCurrentThread(&env, NULL);
+#endif
 
     LOGI("Render thread: Making EGL context current.");
     if (!eglMakeCurrent(egl_display, egl_surface, egl_surface, egl_context)) {
@@ -76,10 +94,17 @@ static void *render_loop(void *arg) {
         if (!render_thread_running) break;
 
         if (mpv_gl && egl_surface != EGL_NO_SURFACE) {
+#ifdef __ANDROID__
+            int w = ANativeWindow_getWidth(native_window);
+            int h = ANativeWindow_getHeight(native_window);
+#else
+            int w = 1920;
+            int h = 1080;
+#endif
             mpv_opengl_fbo fbo = {
                 .fbo = 0, // 0 = Default framebuffer (our EGLCreateWindowSurface!)
-                .w = ANativeWindow_getWidth(native_window),
-                .h = ANativeWindow_getHeight(native_window),
+                .w = w,
+                .h = h,
                 .internal_format = 0
             };
             mpv_render_param params[] = {
@@ -90,13 +115,29 @@ static void *render_loop(void *arg) {
             // Draw frame
             mpv_render_context_render(mpv_gl, params);
             
+#ifdef __ANDROID__
             // Push to Android UI
             eglSwapBuffers(egl_display, egl_surface);
+#else
+            // Read pixels for Tizen/Desktop Flutter texture
+            if (!frame_pixels) {
+                frame_pixels = (uint8_t*)malloc(w * h * 4);
+            }
+            glReadPixels(0, 0, w, h, GL_RGBA, GL_UNSIGNED_BYTE, frame_pixels);
+
+            // Signal Tizen plugin that a frame is ready
+            if (on_frame_available_cb) {
+                on_frame_available_cb();
+            }
+            eglSwapBuffers(egl_display, egl_surface);
+#endif
         }
     }
 
     LOGI("Render thread exiting.");
+#ifdef __ANDROID__
     if (global_jvm) global_jvm->DetachCurrentThread();
+#endif
     return NULL;
 }
 
@@ -105,6 +146,7 @@ static void *render_loop(void *arg) {
 // ============================================================================
 // These use the standard JNI naming convention so Android can find them.
 
+#ifdef __ANDROID__
 extern "C"
 JNIEXPORT void JNICALL
 Java_com_vivaan_vcore_VcorePlugin_nativeInitJVM(JNIEnv *env, jobject thiz) {
@@ -139,16 +181,31 @@ Java_com_vivaan_vcore_VcorePlugin_nativeDetachSurface(JNIEnv *env, jobject thiz)
         LOGI("ANativeWindow detached.");
     }
 }
+#endif
 
 // ============================================================================
 // FFI Functions — Called from Dart
 // ============================================================================
 extern "C" {
 
+#ifndef __ANDROID__
+    __attribute__((visibility("default"))) __attribute__((used))
+    void set_frame_available_callback(void (*callback)()) {
+        on_frame_available_cb = callback;
+    }
+
+    __attribute__((visibility("default"))) __attribute__((used))
+    const uint8_t* get_current_frame_pixels() {
+        return frame_pixels;
+    }
+#endif
+
+#ifdef __ANDROID__
     JNIEXPORT jint JNICALL JNI_OnLoad(JavaVM *vm, void *reserved) {
         global_jvm = vm;
         return JNI_VERSION_1_6;
     }
+#endif
 
     __attribute__((visibility("default"))) __attribute__((used))
     int32_t check_engine_health() {
@@ -157,6 +214,7 @@ extern "C" {
 
     __attribute__((visibility("default"))) __attribute__((used))
     int64_t create_player() {
+#ifdef __ANDROID__
         if (!global_jvm || !native_window) {
             LOGE("create_player: FATAL! JavaVM or ANativeWindow is null.");
             return 0;
@@ -168,34 +226,32 @@ extern "C" {
         }
 
         // CRAZY IMPORTANT: Manually inject the JVM right into FFmpeg's low-level JNI module!
-        // mpv's hwdec probing crashes inside `hwdec_aimagereader.c` asserting `env != NULL`.
-        // The definitive fix is to call av_jni_set_java_vm inside libmpv explicitly.
         void *mpv_handle = dlopen("libmpv.so", RTLD_NOW | RTLD_GLOBAL);
         if (mpv_handle) {
             auto av_jni_set_vm = (int (*)(void*, void*))dlsym(mpv_handle, "av_jni_set_java_vm");
             if (av_jni_set_vm) {
                 av_jni_set_vm(global_jvm, NULL);
                 LOGI("SUCCESS: Injected JVM directly into FFmpeg av_jni_set_java_vm!");
-            } else {
-                LOGE("WARNING: av_jni_set_java_vm not found in libmpv.so!");
             }
-            
             auto mpv_jni_set_vm = (void (*)(void*, void*))dlsym(mpv_handle, "jni_set_java_vm");
             if (mpv_jni_set_vm) {
                 mpv_jni_set_vm(global_jvm, NULL);
                 LOGI("SUCCESS: Injected JVM directly into mpv jni_set_java_vm!");
             }
             dlclose(mpv_handle);
-        } else {
-            LOGE("WARNING: Could not dlopen libmpv.so to inject JVM!");
         }
+#endif
 
         // --- 1. SET UP EGL USING THE FLUTTER SURFACE ---
         egl_display = eglGetDisplay(EGL_DEFAULT_DISPLAY);
         eglInitialize(egl_display, NULL, NULL);
 
         EGLint configAttribs[] = {
+#ifdef __ANDROID__
             EGL_SURFACE_TYPE, EGL_WINDOW_BIT,
+#else
+            EGL_SURFACE_TYPE, EGL_PBUFFER_BIT,
+#endif
             EGL_RENDERABLE_TYPE, EGL_OPENGL_ES3_BIT,
             EGL_RED_SIZE, 8, EGL_GREEN_SIZE, 8, EGL_BLUE_SIZE, 8,
             EGL_NONE
@@ -206,19 +262,26 @@ extern "C" {
         EGLint contextAttribs[] = { EGL_CONTEXT_CLIENT_VERSION, 3, EGL_NONE };
         egl_context = eglCreateContext(egl_display, egl_config, EGL_NO_CONTEXT, contextAttribs);
         
+#ifdef __ANDROID__
         // This is the magic bridge: EGL surface bound directly to Flutter's ANativeWindow
         egl_surface = eglCreateWindowSurface(egl_display, egl_config, native_window, NULL);
+#else
+        EGLint pbufferAttribs[] = { EGL_WIDTH, 1920, EGL_HEIGHT, 1080, EGL_NONE };
+        egl_surface = eglCreatePbufferSurface(egl_display, egl_config, pbufferAttribs);
+#endif
         eglMakeCurrent(egl_display, egl_surface, egl_surface, egl_context);
 
         // --- 2. CREATE MPV ---
         mpv_ctx = mpv_create();
         
+#ifdef __ANDROID__
         // Disable Android JNI hardware decoding explicitly since hwdec_aimagereader asserts env=NULL
         mpv_set_option_string(mpv_ctx, "hwdec", "no");
         
         if (global_jvm) {
             mpv_set_option(mpv_ctx, "android-jvm", MPV_FORMAT_INT64, &global_jvm);
         }
+#endif
 
         // We do NOT use wid here. We use OpenGL FBO rendering.
 
@@ -419,6 +482,13 @@ extern "C" {
                 egl_surface = EGL_NO_SURFACE;
                 egl_context = EGL_NO_CONTEXT;
             }
+
+#ifndef __ANDROID__
+            if (frame_pixels) {
+                free(frame_pixels);
+                frame_pixels = NULL;
+            }
+#endif
         }
     }
 }

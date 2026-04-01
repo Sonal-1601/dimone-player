@@ -41,6 +41,9 @@ flutter:
         pluginClass: VcorePlugin
       ios:
         pluginClass: VcorePlugin
+      tizen:
+        pluginClass: VcorePlugin
+        fileName: vcore_plugin.h
 
   # To add assets to your plugin package, add an assets section, like this:
   # assets:
