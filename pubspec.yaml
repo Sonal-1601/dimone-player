@@ -1,7 +1,8 @@
 name: vcore
-description: "A new Flutter plugin project."
+description: "A Flutter plugin for native media playback and DRM support."
 version: 0.0.1
-homepage:
+homepage: https://github.com/Vivaan025/vcore
+repository: https://github.com/Vivaan025/vcore
 
 environment:
   sdk: ^3.10.7
